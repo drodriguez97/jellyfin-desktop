@@ -1,5 +1,10 @@
 /* eslint-disable indent */
 (function() {
+    const SEEK_STALL_MS = 3000;
+    const STALL_WINDOW_MS = 60000;
+    const LONG_STALL_MS = 5000;
+    const QUALITY_HOLD_MS = 30 * 60000;
+
     function getMediaStreamAudioTracks(mediaSource) {
         return mediaSource.MediaStreams.filter(function (s) {
             return s.Type === 'Audio';
@@ -7,7 +12,8 @@
     }
 
     class mpvVideoPlayer {
-        constructor({ events, loading, appRouter, globalize, appHost, appSettings, confirm, dashboard }) {
+        constructor({ events, loading, appRouter, globalize, appHost, appSettings, confirm, dashboard, playbackManager }) {
+            this.playbackManager = playbackManager;
             this.events = events;
             this.loading = loading;
             this.appRouter = appRouter;
@@ -178,6 +184,8 @@
                     window.api.player.setVideoRectangle(0, 0, 0, 0);
                 }
 
+                this._stall = null;
+
                 if (this._paused) {
                     this._paused = false;
                     this.events.trigger(this, 'unpause');
@@ -205,29 +213,41 @@
              * @param e {Event} The event received from the `<video>` element
              */
             this.onError = async (error) => {
-                this.removeMediaDialog();
                 console.error(`media error: ${error}`);
 
+                const playOptions = this._currentPlayOptions;
+                if (!playOptions) return; // stopped in the meantime
+
+                this.removeMediaDialog();
+                this.loading.hide();
+
                 const errorData = {
-                    type: 'mediadecodeerror'
+                    // jellyfin-web looks up its message as 'PlaybackError.' + type
+                    type: 'MEDIA_DECODE_ERROR'
                 };
 
-                try {
-                    await confirm({
-                        title: "Playback Failed",
-                        text: `Playback failed with error "${error}". Retry with transcode? (Note this may hang the player.)`,
-                        cancelText: "Cancel",
-                        confirmText: "Retry"
-                    });
-                } catch (ex) {
-                    // User declined retry
-                    errorData.streamInfo = {
-                        // Prevent jellyfin-web retrying with transcode
-                        // which crashes the player
-                        mediaSource: {
-                            SupportsTranscoding: false
-                        }
-                    };
+                if (playOptions.mediaSource.SupportsTranscoding) {
+                    try {
+                        // jellyfin-web's own dialog, not window.confirm
+                        await confirm({
+                            title: "Playback Failed",
+                            text: `Playback failed with error "${error}". Retry with transcode? (Note this may hang the player.)`,
+                            cancelText: "Cancel",
+                            confirmText: "Retry"
+                        });
+                    } catch (ex) {
+                        // User declined retry
+                        errorData.streamInfo = {
+                            // Prevent jellyfin-web retrying with transcode
+                            // which crashes the player
+                            mediaSource: {
+                                SupportsTranscoding: false
+                            }
+                        };
+                    }
+
+                    // The answer came after a stop or the start of something else
+                    if (this._currentPlayOptions !== playOptions) return;
                 }
 
                 this.events.trigger(this, 'error', [errorData]);
@@ -236,6 +256,80 @@
             this.onDuration = (duration) => {
                 this._duration = duration;
             };
+
+            /**
+             * @private
+             * Show the loading indicator while mpv is seeking or waiting
+             * for data, so a held frame doesn't look like a hang.
+             */
+            this.onBuffering = () => {
+                if (this._started) {
+                    this.loading.show();
+                    this.onWaiting();
+                    this.noteStall();
+                }
+            };
+
+            /**
+             * @private
+             * Every player signal this plugin listens to. createMediaElement
+             * connects exactly this list and destroy disconnects it, so
+             * nothing accumulates from one playback to the next.
+             */
+            this._signalHandlers = [
+                ['playing', this.onPlaying],
+                ['positionUpdate', this.onTimeUpdate],
+                ['finished', this.onEnded],
+                ['updateDuration', this.onDuration],
+                ['error', this.onError],
+                ['paused', this.onPause],
+                ['bufferedRangesUpdated', this.onBufferedRangesUpdated],
+                ['buffering', this.onBuffering],
+                ['canceled', () => console.log('[MPV Signal] canceled')],
+                ['stopped', () => console.log('[MPV Signal] stopped')],
+                ['stateChanged', (newState, oldState) => console.log(`[MPV Signal] stateChanged: ${oldState} -> ${newState}`)],
+                ['videoPlaybackActive', (active) => console.log(`[MPV Signal] videoPlaybackActive: ${active}`)],
+                ['windowVisible', (visible) => console.log(`[MPV Signal] windowVisible: ${visible}`)],
+                ['onVideoRecangleChanged', () => console.log('[MPV Signal] onVideoRecangleChanged')],
+                ['onMetaData', (meta) => console.log(`[MPV Signal] onMetaData: ${JSON.stringify(meta)}`)]
+            ];
+        }
+
+        /**
+         * @private
+         * With Auto quality the original file is played first (bitrateTest.js).
+         * If it can't keep up, which shows as two stalls within a minute or one
+         * that lasts, jellyfin-web is asked to measure the connection again and
+         * switch to a version that fits, as its own quality menu would.
+         * Stalls caused by seeking don't count.
+         */
+        noteStall() {
+            const options = this._currentPlayOptions;
+            const quality = window.jfdQuality;
+            if (!options || options.playMethod === 'Transcode' || this._steppedDown
+                || !this.playbackManager || !quality?.isAuto()) return;
+            const now = performance.now();
+            if (this._lastSeekAt !== undefined && now - this._lastSeekAt < SEEK_STALL_MS) return;
+            this._stalls = (this._stalls || []).filter((t) => now - t < STALL_WINDOW_MS);
+            this._stalls.push(now);
+            if (this._stalls.length >= 2) return this.stepDown();
+            clearTimeout(this._stallTimer);
+            const stall = this._stall = {};
+            this._stallTimer = setTimeout(() => {
+                if (this._stall === stall) this.stepDown();
+            }, LONG_STALL_MS);
+        }
+
+        /**
+         * @private
+         */
+        stepDown() {
+            if (this._steppedDown) return;
+            this._steppedDown = true;
+            clearTimeout(this._stallTimer);
+            console.log('[MPV] original file can\'t keep up, asking for a lighter version');
+            window.jfdQuality.hold(QUALITY_HOLD_MS);
+            this.playbackManager.setMaxStreamingBitrate({ enableAutomaticBitrateDetection: true }, this);
         }
 
         currentSrc() {
@@ -244,6 +338,10 @@
 
         async play(options) {
             this._started = false;
+            this._steppedDown = false;
+            this._stalls = [];
+            this._stall = null;
+            clearTimeout(this._stallTimer);
             this._timeUpdated = false;
             this._currentTime = null;
             this._bufferedRanges = [];
@@ -304,7 +402,7 @@
          * @private
          */
         setCurrentSrc(elem, options) {
-            return new Promise((resolve) => {
+            return new Promise((resolve, reject) => {
                 const val = options.url;
                 this._currentSrc = val;
                 console.debug(`playing url: ${val}`);
@@ -328,8 +426,9 @@
 
                 const streams = options.mediaSource?.MediaStreams || [];
 
-                // Handle audio
-                const audioRelIndex = this._audioTrackIndexToSetOnPlaying != null && this._audioTrackIndexToSetOnPlaying >= 0
+                // Handle audio. A transcode has only the chosen track, while
+                // MediaStreams still lists those of the original file.
+                const audioRelIndex = options.playMethod !== 'Transcode' && this._audioTrackIndexToSetOnPlaying != null && this._audioTrackIndexToSetOnPlaying >= 0
                     ? this.getRelativeIndexByType(streams, this._audioTrackIndexToSetOnPlaying, 'Audio')
                     : 1;
 
@@ -355,8 +454,7 @@
                     { startMilliseconds: ms, autoplay: true },
                     streamdata,
                     audioRelIndex,
-                    subtitleParam,
-                    resolve);
+                    subtitleParam).then(resolve, reject);
             });
         }
 
@@ -479,6 +577,7 @@
             const dlg = this._videoDialog;
             if (dlg) {
                 this.setTransparency(0); // TRANSPARENCY_LEVEL.None
+                document.documentElement.classList.remove('jfd-video');
                 this._videoDialog = null;
                 dlg.parentNode.removeChild(dlg);
             }
@@ -495,14 +594,10 @@
             const player = window.api.player;
             this._hasConnection = false;
             this._bufferedRanges = [];
-            player.playing.disconnect(this.onPlaying);
-            player.positionUpdate.disconnect(this.onTimeUpdate);
-            player.finished.disconnect(this.onEnded);
             this._duration = undefined;
-            player.updateDuration.disconnect(this.onDuration);
-            player.error.disconnect(this.onError);
-            player.paused.disconnect(this.onPause);
-            player.bufferedRangesUpdated.disconnect(this.onBufferedRangesUpdated);
+            for (const [signal, handler] of this._signalHandlers) {
+                player[signal].disconnect(handler);
+            }
         }
 
         /**
@@ -540,33 +635,16 @@
 
                 document.body.insertBefore(dlg, document.body.firstChild);
                 this.setTransparency(2); // TRANSPARENCY_LEVEL.Full
+                // Themes may draw decorations behind the page, which would
+                // show over the video.
+                document.documentElement.classList.add('jfd-video');
                 this._videoDialog = dlg;
                 const player = window.api.player;
                 if (!this._hasConnection) {
                     this._hasConnection = true;
-                    player.playing.connect(this.onPlaying);
-                    player.positionUpdate.connect(this.onTimeUpdate);
-                    player.finished.connect(this.onEnded);
-                    player.updateDuration.connect(this.onDuration);
-                    player.error.connect(this.onError);
-                    player.paused.connect(this.onPause);
-                    player.bufferedRangesUpdated.connect(this.onBufferedRangesUpdated);
-
-                    // Show the loading indicator while mpv is seeking or waiting
-                    // for data, so a held frame doesn't look like a hang.
-                    player.buffering.connect((percent) => {
-                        if (this._started) {
-                            this.loading.show();
-                            this.onWaiting();
-                        }
-                    });
-                    player.canceled.connect(() => console.log('[MPV Signal] canceled'));
-                    player.stopped.connect(() => console.log('[MPV Signal] stopped'));
-                    player.stateChanged.connect((newState, oldState) => console.log(`[MPV Signal] stateChanged: ${oldState} -> ${newState}`));
-                    player.videoPlaybackActive.connect((active) => console.log(`[MPV Signal] videoPlaybackActive: ${active}`));
-                    player.windowVisible.connect((visible) => console.log(`[MPV Signal] windowVisible: ${visible}`));
-                    player.onVideoRecangleChanged.connect(() => console.log('[MPV Signal] onVideoRecangleChanged'));
-                    player.onMetaData.connect((meta) => console.log(`[MPV Signal] onMetaData: ${JSON.stringify(meta)}`));
+                    for (const [signal, handler] of this._signalHandlers) {
+                        player[signal].connect(handler);
+                    }
                 }
 
                 if (options.fullscreen) {
@@ -646,6 +724,7 @@
     // Save this for when playback stops, because querying the time at that point might return 0
     currentTime(val) {
         if (val != null) {
+            this._lastSeekAt = performance.now();
             window.api.player.seekTo(val);
             return;
         }

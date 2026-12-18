@@ -17,22 +17,24 @@
 
     function makeSignal(objectName, signalName) {
         const handlers = new Set();
-        let unlisten = null;
+        let listening = null;
         const eventName = objectName + ':' + signalName;
         const ensureListening = () => {
-            if (unlisten) return;
-            unlisten = true;
-            listen(eventName, (event) => {
+            if (listening) return listening;
+            listening = listen(eventName, (event) => {
                 // Payloads are emitted as argument tuples; a unit payload arrives as null.
                 const p = event.payload;
                 const args = Array.isArray(p) ? p : (p === null || p === undefined ? [] : [p]);
                 for (const fn of Array.from(handlers)) {
                     try { fn(...args); } catch (e) { console.error('[api] handler for ' + eventName + ' failed:', e); }
                 }
-            }).catch((e) => { unlisten = null; console.error('[api] listen ' + eventName + ' failed:', e); });
+            }).catch((e) => { listening = null; console.error('[api] listen ' + eventName + ' failed:', e); });
+            return listening;
         };
         return {
-            connect(fn) { handlers.add(fn); ensureListening(); },
+            // Resolves once native events reach the handler; await it before a
+            // call whose answer arrives as an event.
+            connect(fn) { handlers.add(fn); return ensureListening(); },
             disconnect(fn) { handlers.delete(fn); }
         };
     }
@@ -49,6 +51,9 @@
             params.forEach((name, i) => { if (i < args.length) payload[name] = args[i]; });
             const p = invoke(command, payload);
             if (callback) p.then(callback, (e) => { console.error('[api] ' + command + ' failed:', e); callback(undefined); });
+            // Most callers fire and forget, so log failures here. Callers that
+            // await the returned promise still see the rejection.
+            else p.catch((e) => console.error('[api] ' + command + ' failed:', e));
             return p;
         };
     }

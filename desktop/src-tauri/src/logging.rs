@@ -2,6 +2,7 @@
 //! mirroring the Qt `Log` helper (`profiles/<id>/logs/jellyfin-desktop.log`,
 //! previous runs kept as `.log.1` ... `.log.10`).
 
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -15,16 +16,21 @@ const MAX_LOGS: usize = 10;
 #[path = "logging_tests.rs"]
 mod tests;
 
-/// Replaces the 32 characters following known token markers with `x`.
-pub fn censor(msg: &str) -> String {
-    const MARKERS: [&str; 6] = [
-        "api_key=",
-        "X-MediaBrowser-Token%3D",
-        "X-MediaBrowser-Token=",
-        "ApiKey=",
-        "AccessToken=",
-        "AccessToken\":\"",
-    ];
+const MARKERS: [&str; 6] = [
+    "api_key=",
+    "X-MediaBrowser-Token%3D",
+    "X-MediaBrowser-Token=",
+    "ApiKey=",
+    "AccessToken=",
+    "AccessToken\":\"",
+];
+
+/// Replaces the 32 characters following known token markers with `x`. Text
+/// without a marker, which is nearly every log line, is returned as it is.
+pub fn censor(msg: &str) -> Cow<'_, str> {
+    if !MARKERS.iter().any(|marker| msg.contains(marker)) {
+        return Cow::Borrowed(msg);
+    }
     let mut out = msg.to_string();
     for marker in MARKERS {
         let mut start = 0;
@@ -39,19 +45,19 @@ pub fn censor(msg: &str) -> String {
             start = end;
         }
     }
-    out
+    Cow::Owned(out)
 }
 
-struct CensoringFile(Mutex<File>);
+struct Censoring<W>(Mutex<W>);
 
-struct CensoringWriter<'a>(&'a CensoringFile);
+struct CensoringWriter<'a, W>(&'a Censoring<W>);
 
-impl Write for CensoringWriter<'_> {
+impl<W: Write> Write for CensoringWriter<'_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let text = String::from_utf8_lossy(buf);
         let censored = censor(&text);
-        let mut file = self.0 .0.lock().unwrap();
-        file.write_all(censored.as_bytes())?;
+        let mut out = self.0 .0.lock().unwrap();
+        out.write_all(censored.as_bytes())?;
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -59,8 +65,8 @@ impl Write for CensoringWriter<'_> {
     }
 }
 
-impl<'a> MakeWriter<'a> for CensoringFile {
-    type Writer = CensoringWriter<'a>;
+impl<'a, W: Write + 'a> MakeWriter<'a> for Censoring<W> {
+    type Writer = CensoringWriter<'a, W>;
     fn make_writer(&'a self) -> Self::Writer {
         CensoringWriter(self)
     }
@@ -94,11 +100,11 @@ pub fn init(log_dir: &Path, level: &str) -> PathBuf {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
 
-    let stderr_layer = tracing_subscriber::fmt::layer().with_writer(io::stderr).with_target(true);
+    let stderr_layer = tracing_subscriber::fmt::layer().with_writer(Censoring(Mutex::new(io::stderr()))).with_target(true);
     match file {
         Ok(f) => {
             let file_layer = tracing_subscriber::fmt::layer()
-                .with_writer(CensoringFile(Mutex::new(f)))
+                .with_writer(Censoring(Mutex::new(f)))
                 .with_ansi(false)
                 .with_target(true);
             tracing_subscriber::registry().with(filter).with(stderr_layer).with(file_layer).init();

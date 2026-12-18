@@ -75,6 +75,42 @@ fn end_reasons_map_to_states() {
 }
 
 #[test]
+fn mpv_end_reasons() {
+    use libmpv2_sys as sys;
+    assert_eq!(EndReason::from_mpv(sys::mpv_end_file_reason_MPV_END_FILE_REASON_ERROR), Some(EndReason::Error));
+    assert_eq!(EndReason::from_mpv(sys::mpv_end_file_reason_MPV_END_FILE_REASON_STOP), Some(EndReason::Stop));
+    assert_eq!(EndReason::from_mpv(sys::mpv_end_file_reason_MPV_END_FILE_REASON_EOF), Some(EndReason::Eof));
+    assert_eq!(EndReason::from_mpv(sys::mpv_end_file_reason_MPV_END_FILE_REASON_QUIT), Some(EndReason::Eof));
+    // a playlist goes on with its first entry
+    assert_eq!(EndReason::from_mpv(sys::mpv_end_file_reason_MPV_END_FILE_REASON_REDIRECT), None);
+}
+
+#[test]
+fn a_file_that_ends_far_from_its_end_ended_early() {
+    let now = t0();
+    let mut t = Tracker::new();
+    t.start_file();
+    assert!(!t.ended_early(None), "unknown length");
+    t.duration = 3600.0;
+    t.position_update(1200.0, now);
+    assert!(t.ended_early(None));
+    // a seek to the end can finish the file before its position is reported
+    assert!(!t.ended_early(Some(3599.0)));
+    assert!(t.ended_early(Some(600.0)));
+    // less than 5 % left
+    t.position_update(3500.0, now);
+    assert!(!t.ended_early(None));
+    // less than 30 seconds left
+    t.duration = 60.0;
+    t.position_update(35.0, now);
+    assert!(!t.ended_early(None));
+    // nothing carries over to the next file
+    t.start_file();
+    t.duration = 3600.0;
+    assert!(t.ended_early(None));
+}
+
+#[test]
 fn video_active_needs_a_visible_window() {
     let mut t = Tracker::new();
     t.start_file();
@@ -113,4 +149,46 @@ fn cache_ranges_convert_to_ticks() {
     assert!(cache_ranges("{}").is_empty());
     assert!(cache_ranges("not json").is_empty());
     assert_eq!(cache_ranges(r#"{"seekable-ranges":[{}]}"#), vec![json!({"start": 0, "end": 0})]);
+}
+
+fn cache_json(end: f64) -> String {
+    format!(r#"{{"seekable-ranges":[{{"start":0,"end":{end}}}]}}"#)
+}
+
+fn reported_end(ranges: Option<Vec<Value>>) -> Option<i64> {
+    ranges.map(|r| r[0]["end"].as_i64().unwrap() / 10_000_000)
+}
+
+#[test]
+fn ranges_are_rate_limited_and_the_newest_is_delivered() {
+    let mut r = RangeReporter::default();
+    let t = t0();
+    assert_eq!(r.poll(t), None);
+    assert_eq!(reported_end(r.offer(&cache_json(10.0), t)), Some(10));
+    assert_eq!(r.offer(&cache_json(20.0), t + Duration::from_millis(150)), None);
+    assert_eq!(r.offer(&cache_json(30.0), t + Duration::from_millis(300)), None);
+    // no further change from mpv: the held-back state still goes out, once
+    assert_eq!(reported_end(r.poll(t + RANGES_INTERVAL)), Some(30));
+    assert_eq!(r.poll(t + RANGES_INTERVAL * 10), None);
+}
+
+#[test]
+fn unchanged_ranges_are_not_reported_again() {
+    let mut r = RangeReporter::default();
+    let t = t0();
+    r.offer(&cache_json(10.0), t);
+    assert_eq!(r.offer(&cache_json(10.0), t + RANGES_INTERVAL * 10), None);
+    r.reset();
+    assert_eq!(reported_end(r.offer(&cache_json(10.0), t)), Some(10));
+}
+
+#[test]
+fn small_changes_wait_longer_but_structural_ones_do_not() {
+    let mut r = RangeReporter::default();
+    let t = t0();
+    r.offer(&cache_json(10.0), t);
+    assert_eq!(r.offer(&cache_json(10.5), t + RANGES_INTERVAL), None);
+    assert!(r.poll(t + RANGES_INTERVAL_SMALL).is_some());
+    let two = r#"{"seekable-ranges":[{"start":0,"end":10.5},{"start":60,"end":61}]}"#;
+    assert_eq!(r.offer(two, t + RANGES_INTERVAL_SMALL + RANGES_INTERVAL).map(|v| v.len()), Some(2));
 }

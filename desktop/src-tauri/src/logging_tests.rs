@@ -25,6 +25,12 @@ fn censor_handles_short_tails_and_multibyte_text() {
 }
 
 #[test]
+fn censor_copies_only_text_with_a_token() {
+    assert!(matches!(censor("INFO player: position=12 Token= key=\"a\""), Cow::Borrowed(_)));
+    assert!(matches!(censor("https://x/?ApiKey=abc"), Cow::Owned(_)));
+}
+
+#[test]
 fn rotate_shifts_older_logs_and_drops_the_tenth() {
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("jellyfin-desktop.log");
@@ -44,6 +50,27 @@ fn rotate_shifts_older_logs_and_drops_the_tenth() {
     // rotating an empty dir just returns the main path
     let empty = tempfile::tempdir().unwrap();
     assert_eq!(rotate(empty.path()), empty.path().join("jellyfin-desktop.log"));
+}
+
+/// Runs `stderr_child` in a process of its own to see what `init` sends to stderr.
+#[test]
+fn stderr_is_censored_too() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["logging::tests::stderr_child", "--exact", "--ignored", "--nocapture"])
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("hello api_key=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx end"), "{text}");
+    assert!(!text.contains("0123456789abcdef"), "{text}");
+}
+
+#[test]
+#[ignore = "run by stderr_is_censored_too"]
+fn stderr_child() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path(), "info");
+    tracing::info!("hello api_key=0123456789abcdef0123456789abcdef end");
 }
 
 #[test]

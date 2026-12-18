@@ -1,6 +1,7 @@
 //! System-level commands: server connectivity probing, update check,
 //! external URLs, user scripts, exit/restart (port of `SystemComponent`).
 
+use crate::connectivity::{EarlyProbe, EARLY_PROBE_MAX_AGE};
 use crate::profiles::Profile;
 use crate::settings::{self, Settings};
 use parking_lot::Mutex;
@@ -30,21 +31,35 @@ impl SystemState {
 /// Probes `<base>/System/Info/Public`; retries every few seconds until it
 /// succeeds or is cancelled. Results are reported through
 /// `system:serverConnectivityResult` / `system:serverConnectivityAttemptFailed`.
+/// The first attempt may be answered by the probe started at launch.
 async fn connectivity_loop(app: AppHandle, state: Arc<ConnectivityCtx>, url: String, generation: u64) {
+    let mut early = state.early.lock().take();
     loop {
         if state.generation.load(Ordering::SeqCst) != generation {
             return;
         }
         let ignore_ssl = state.settings.lock().bool(settings::SECTION_MAIN, "ignoreSSLErrors");
-        let client = crate::connectivity::http_client(ignore_ssl, CONNECTIVITY_TIMEOUT_MS);
-        let outcome = crate::connectivity::probe(&client, &url).await;
+        let reused = match early.take() {
+            Some(probe) => probe.outcome_for(&url, ignore_ssl, EARLY_PROBE_MAX_AGE).await,
+            None => None,
+        };
+        let outcome = match reused {
+            Some(outcome) => {
+                info!("using the connectivity check started at launch");
+                outcome
+            }
+            None => {
+                let client = crate::connectivity::http_client(ignore_ssl, CONNECTIVITY_TIMEOUT_MS);
+                crate::connectivity::probe(&client, &url).await
+            }
+        };
 
         if state.generation.load(Ordering::SeqCst) != generation {
             return;
         }
         match outcome {
             Ok(resolved) => {
-                let _ = app.emit("system:serverConnectivityResult", (url.clone(), true, resolved));
+                let _ = app.emit("system:serverConnectivityResult", (url, true, resolved));
                 return;
             }
             Err(reason) => {
@@ -59,6 +74,8 @@ async fn connectivity_loop(app: AppHandle, state: Arc<ConnectivityCtx>, url: Str
 pub struct ConnectivityCtx {
     pub settings: Arc<Mutex<Settings>>,
     pub generation: AtomicU64,
+    /// The probe started at launch, until the first check takes it.
+    pub early: Mutex<Option<EarlyProbe>>,
 }
 
 #[tauri::command]

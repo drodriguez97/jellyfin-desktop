@@ -20,9 +20,10 @@ pub const DISK_CACHE_MIN: i64 = GIB;
 /// pause state and the user agent the web client asked for.
 pub fn loadfile_options(options: &Value, metadata: &Value) -> String {
     let mut extra = String::new();
-    let start_ms = options.get("startMilliseconds").and_then(Value::as_i64).unwrap_or(0);
-    if start_ms != 0 {
-        extra.push_str(&format!("start=+{},", start_ms as f64 / 1000.0));
+    // Positions saved by other clients are not whole milliseconds.
+    let start_ms = options.get("startMilliseconds").and_then(Value::as_f64).unwrap_or(0.0);
+    if start_ms != 0.0 {
+        extra.push_str(&format!("start=+{:.3},", start_ms / 1000.0));
     }
     extra.push_str("aid=no,sid=no,");
     if metadata.get("type").and_then(Value::as_str) == Some("music") {
@@ -49,6 +50,23 @@ pub fn hwdec_options(setting: &str) -> (&'static str, &'static str) {
         "enabled" => ("auto-safe", "no"),
         "copy" => ("auto-copy-safe", "no"),
         _ => ("no", "no"),
+    }
+}
+
+/// The scaler options of the "efficient" `video.scaling` mode. Measured against
+/// mpv's defaults at 1920x1080 output: 0.14 instead of 2.9 ms of GPU time per
+/// 4K frame and 0.14 instead of 0.60 ms per 1080p frame.
+pub const EFFICIENT_SCALING: [(&str, &str); 4] =
+    [("cscale", "bilinear"), ("dscale", "bilinear"), ("correct-downscaling", "no"), ("linear-downscaling", "no")];
+
+/// Whether the `video.scaling` setting means efficient scalers here. "auto"
+/// saves power on battery-powered computers, unless the user has an mpv.conf,
+/// which may choose scalers itself.
+pub fn efficient_scaling(setting: &str, has_battery: bool, has_mpv_conf: bool) -> bool {
+    match setting {
+        "efficient" => true,
+        "high" => false,
+        _ => has_battery && !has_mpv_conf,
     }
 }
 
