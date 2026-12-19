@@ -421,7 +421,7 @@
                 const videoStream = (options.mediaSource?.MediaStreams || []).find((s) => s.Type === 'Video');
                 const range = videoStream?.VideoRangeType || videoStream?.VideoRange;
                 if (range) {
-                    streamdata.hdr = range !== 'SDR' && !(options.playMethod === 'Transcode' && jmpInfo.weakGraphics);
+                    streamdata.hdr = range !== 'SDR' && !(options.playMethod === 'Transcode' && jmpInfo.settings.video.force_transcode_hdr);
                 }
                 const fps = this.tryGetFramerate(options);
                 if (fps) {
