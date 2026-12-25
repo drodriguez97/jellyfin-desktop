@@ -178,9 +178,67 @@ fn audio_devices() {
 
 #[test]
 fn efficient_scaling_is_automatic_only_on_battery_powered_computers() {
-    assert!(efficient_scaling("auto", true, false));
-    assert!(!efficient_scaling("auto", false, false));
-    assert!(!efficient_scaling("auto", true, true));
-    assert!(efficient_scaling("efficient", false, true));
-    assert!(!efficient_scaling("high", true, false));
+    assert!(efficient_scaling("auto", true, false, false));
+    assert!(efficient_scaling("auto", false, true, false));
+    assert!(!efficient_scaling("auto", false, false, false));
+    assert!(!efficient_scaling("auto", true, true, true));
+    assert!(efficient_scaling("efficient", false, false, true));
+    assert!(!efficient_scaling("high", true, true, false));
+}
+
+#[test]
+fn frames_are_blended_only_when_the_screen_rate_does_not_fit() {
+    assert!(blend_frames(23.976, 59.94));
+    assert!(blend_frames(25.0, 60.0));
+    assert!(!blend_frames(23.976, 119.88));
+    assert!(!blend_frames(23.976, 23.976));
+    assert!(!blend_frames(29.97, 59.94));
+    assert!(!blend_frames(59.94, 60.0));
+    assert!(!blend_frames(0.0, 60.0));
+    assert!(!blend_frames(24.0, 0.0));
+}
+
+#[test]
+fn shared_memory_and_software_graphics_count_as_weak() {
+    assert!(weak_gpu(128, false));
+    assert!(weak_gpu(512, false));
+    assert!(weak_gpu(8192, true));
+    assert!(!weak_gpu(12288, false));
+    assert!(!weak_gpu(1024, false));
+}
+
+#[test]
+fn weak_graphics_get_the_older_renderer_unless_high_quality_is_chosen() {
+    assert_eq!(video_output(true, "auto"), "gpu");
+    assert_eq!(video_output(true, "efficient"), "gpu");
+    assert_eq!(video_output(true, "high"), "gpu-next,gpu");
+    assert_eq!(video_output(false, "auto"), "gpu-next,gpu");
+}
+
+#[test]
+fn only_4k_in_light_mode_gets_the_reduced_size_filters() {
+    assert_eq!(light_video_filters(true, 3840, true, true), "format=dolbyvision=no,d3d11vpp=scale=0.5");
+    assert_eq!(light_video_filters(true, 3840, true, false), "format=dolbyvision=no");
+    assert_eq!(light_video_filters(true, 3840, false, true), "", "SDR from the server: nothing to save");
+    assert_eq!(light_video_filters(true, 1920, true, true), "");
+    assert_eq!(light_video_filters(false, 3840, true, true), "");
+    assert_eq!(light_video_filters(true, 0, true, true), "");
+}
+
+#[test]
+fn blending_stops_when_frames_are_lost_quickly_but_not_for_a_few() {
+    let mut w = BlendWatch::default();
+    // a few lost now and then: fine
+    for i in 0..60 {
+        assert!(!w.too_many_lost(i as f64, (i / 5) as u64));
+    }
+    // a burst of lost frames within 10 s: stop
+    let mut w = BlendWatch::default();
+    assert!(!w.too_many_lost(0.0, 0));
+    assert!(!w.too_many_lost(4.0, 10));
+    assert!(w.too_many_lost(8.0, 20));
+    // a new file starts its counts at 0
+    let mut w = BlendWatch::default();
+    assert!(!w.too_many_lost(0.0, 500));
+    assert!(!w.too_many_lost(1.0, 2));
 }

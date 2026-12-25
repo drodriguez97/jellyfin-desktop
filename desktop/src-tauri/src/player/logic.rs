@@ -56,17 +56,68 @@ pub fn hwdec_options(setting: &str) -> (&'static str, &'static str) {
 /// The scaler options of the "efficient" `video.scaling` mode. Measured against
 /// mpv's defaults at 1920x1080 output: 0.14 instead of 2.9 ms of GPU time per
 /// 4K frame and 0.14 instead of 0.60 ms per 1080p frame.
-pub const EFFICIENT_SCALING: [(&str, &str); 4] =
-    [("cscale", "bilinear"), ("dscale", "bilinear"), ("correct-downscaling", "no"), ("linear-downscaling", "no")];
+pub const EFFICIENT_SCALING: [(&str, &str); 7] = [
+    // Upscaling too: after the light-mode halving every 4K frame is scaled back
+    // up, and the default scaler for that was the costliest pass on a UHD 620.
+    ("scale", "bilinear"),
+    ("cscale", "bilinear"),
+    ("dscale", "bilinear"),
+    ("correct-downscaling", "no"),
+    ("linear-downscaling", "no"),
+    // Measuring each HDR frame's brightness is a compute pass per frame, the
+    // most costly part of showing HDR on an SDR screen.
+    ("hdr-compute-peak", "no"),
+    ("deband", "no"),
+    // Not cut: 8-bit intermediate frames, no dithering or the "hable" curve
+    // crush shadows to black (measured against full quality on an Intel
+    // UHD 620: similarity 0.38 in a dark scene, against 0.999 with the
+    // defaults), and leaving them gave no visible smoothness gain there.
+];
+
+/// mpv's video output. The older `gpu` renderer is much cheaper on weak
+/// graphics; measured on an Intel UHD 620 it is what leaves room for frame
+/// blending at 4K. "High quality" keeps the newer one everywhere.
+pub fn video_output(weak_gpu: bool, scaling: &str) -> &'static str {
+    if weak_graphics_mode(weak_gpu, scaling) {
+        "gpu"
+    } else {
+        "gpu-next,gpu"
+    }
+}
+
+/// Weak graphics, and the user has not asked for "High quality".
+pub fn weak_graphics_mode(weak_gpu: bool, scaling: &str) -> bool {
+    weak_gpu && scaling != "high"
+}
+
+/// Filters that cut the per-frame work for 4K video in light mode: skip the
+/// Dolby Vision layer (profile 8 files carry a plain HDR10 picture) and let
+/// the GPU's video unit halve the frame before the costly HDR conversion. The
+/// final upscale to the screen is the cheap bilinear one. Empty: none.
+/// `d3d11_frames`: decoded by d3d11va, which the halving filter needs.
+/// Only HDR needs it: SDR has no costly conversion to save, only a blur to lose.
+pub fn light_video_filters(light: bool, video_width: i64, hdr: bool, d3d11_frames: bool) -> &'static str {
+    match (light && hdr && video_width >= 3000, d3d11_frames) {
+        (false, _) => "",
+        (true, true) => "format=dolbyvision=no,d3d11vpp=scale=0.5",
+        (true, false) => "format=dolbyvision=no",
+    }
+}
+
+/// A graphics chip that shares the computer's memory (Intel UHD and the like)
+/// or renders in software has little power to spare for video at 4K.
+pub fn weak_gpu(dedicated_mb: u64, software: bool) -> bool {
+    software || dedicated_mb < 1024
+}
 
 /// Whether the `video.scaling` setting means efficient scalers here. "auto"
 /// saves power on battery-powered computers, unless the user has an mpv.conf,
 /// which may choose scalers itself.
-pub fn efficient_scaling(setting: &str, has_battery: bool, has_mpv_conf: bool) -> bool {
+pub fn efficient_scaling(setting: &str, has_battery: bool, weak_gpu: bool, has_mpv_conf: bool) -> bool {
     match setting {
         "efficient" => true,
         "high" => false,
-        _ => has_battery && !has_mpv_conf,
+        _ => (has_battery || weak_gpu) && !has_mpv_conf,
     }
 }
 
@@ -318,3 +369,42 @@ pub fn effective_audio_device(configured: &str, present: &HashSet<String>) -> St
 #[cfg(test)]
 #[path = "logic_tests.rs"]
 mod tests;
+
+/// Whether frames should be blended for smooth motion: when the screen's
+/// refresh rate is not a whole multiple of the video's frame rate (24 fps film
+/// on a 60 Hz screen), frames alternate between 2 and 3 refreshes, which makes
+/// slow pans judder. When it is a multiple, blending only costs GPU time.
+pub fn blend_frames(fps: f64, display_fps: f64) -> bool {
+    if fps < 1.0 || display_fps < 1.0 {
+        return false;
+    }
+    let ratio = display_fps / fps;
+    (ratio - ratio.round()).abs() > 0.05
+}
+
+/// Watches frames lost while blending. Blending is worth it only while the
+/// GPU keeps up: in heavy scenes a weak chip drops and delays frames instead,
+/// which looks far worse than judder. `lost` is mpv's dropped plus late frame
+/// count, `secs` the time; true once more than `BLEND_LOSS_LIMIT` frames were
+/// lost within `BLEND_LOSS_WINDOW` seconds.
+#[derive(Debug, Default)]
+pub struct BlendWatch {
+    samples: std::collections::VecDeque<(f64, u64)>,
+}
+
+pub const BLEND_LOSS_WINDOW: f64 = 10.0;
+pub const BLEND_LOSS_LIMIT: u64 = 12;
+
+impl BlendWatch {
+    pub fn too_many_lost(&mut self, secs: f64, lost: u64) -> bool {
+        if self.samples.back().is_some_and(|&(_, l)| lost < l) {
+            self.samples.clear(); // counts started again: a new file
+        }
+        self.samples.push_back((secs, lost));
+        while self.samples.front().is_some_and(|&(t, _)| secs - t > BLEND_LOSS_WINDOW) {
+            self.samples.pop_front();
+        }
+        let first = self.samples.front().map_or(lost, |&(_, l)| l);
+        lost - first > BLEND_LOSS_LIMIT
+    }
+}

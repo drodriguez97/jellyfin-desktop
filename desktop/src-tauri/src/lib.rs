@@ -10,6 +10,7 @@ mod logging;
 mod media_keys;
 mod player;
 mod power;
+mod gpu;
 mod profiles;
 mod settings;
 mod shell;
@@ -266,6 +267,13 @@ pub fn run() {
         _ => "info".to_string(),
     };
     let log_path = logging::init(&profile.log_dir(), &level);
+    // A panic on a background thread (mpv events, commands) otherwise only
+    // reaches stderr, which a normal launch has nowhere to show.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        tracing::error!("panic on thread {:?}: {panic}", std::thread::current().name());
+        default_hook(panic);
+    }));
     info!(
         "Starting Jellyfin Desktop {} (profile {:?}, log {})",
         env!("CARGO_PKG_VERSION"),

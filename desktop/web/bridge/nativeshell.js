@@ -76,6 +76,9 @@ function getDeviceProfile() {
         });
     }
 
+    // Only on request: the server's HDR-to-SDR conversion washes the picture out
+    // (lifted blacks, ~6% less color in a 100-frame test), so weak graphics
+    // convert locally in light mode instead (see weak_graphics_mode in player/logic.rs).
     if (jmpInfo.settings.video.force_transcode_hdr) {
         CodecProfiles.push({
             'Type': 'Video',
