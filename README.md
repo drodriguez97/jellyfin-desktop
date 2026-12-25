@@ -38,10 +38,15 @@ original Qt shell has been removed; only the Windows Tauri shell under
 
 ## Downloads
 
-Every push to `master` builds an installer and a portable zip in the
+The installer of the current version is on the
+[releases page](../../releases/latest).
+
+Every push to `master` also builds an installer and a portable zip in the
 [build-desktop-tauri](../../actions/workflows/build-desktop-tauri.yml)
 workflow; the artifacts are attached to each run. The portable zip keeps
-its data in a `data` folder next to the exe.
+its data in a `data` folder next to the exe. When the version in
+`desktop/src-tauri/tauri.conf.json` is new, that run also publishes a
+release with the text of `desktop/release-notes/v<version>.md`.
 
 Builds are not code-signed, so Windows SmartScreen shows a warning on
 first launch.
